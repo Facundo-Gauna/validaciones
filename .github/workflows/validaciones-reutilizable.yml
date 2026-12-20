@@ -1,0 +1,515 @@
+# Validaciones comunes para los pull requests de cualquier repo.
+#
+# Es un workflow reutilizable: cada repo lo llama desde un archivo corto
+# (ver .github/workflows/validaciones.yml y .github/VALIDACIONES.md).
+# Detecta solo qué hay en el repo (Node, Python) y usa las herramientas que el
+# propio proyecto ya declara (scripts lint/test/build, ruff, pytest).
+#
+# La regla de rama tiene que pedir un solo check: "validaciones / Resultado".
+name: Validaciones (reutilizable)
+
+on:
+  workflow_call:
+    inputs:
+      directorios:
+        description: "Carpetas a validar, separadas por espacios. Vacío = detectar solo (raíz y un nivel abajo)."
+        type: string
+        default: ""
+      node-version:
+        description: "Versión de Node si el proyecto no tiene .nvmrc ni .node-version."
+        type: string
+        default: "22"
+      python-version:
+        description: "Versión de Python si el proyecto no tiene .python-version."
+        type: string
+        default: "3.12"
+      comandos-extra:
+        description: "Comandos extra a correr en cada carpeta de Node, uno por línea (por ejemplo: npm run revisar-build)."
+        type: string
+        default: ""
+      nivel-auditoria:
+        description: "Gravedad mínima de una dependencia vulnerable que frena el PR: low, moderate, high o critical."
+        type: string
+        default: "high"
+      tamano-aviso:
+        description: "Líneas cambiadas (sin contar lockfiles) a partir de las que el PR muestra un aviso."
+        type: number
+        default: 600
+      tamano-maximo:
+        description: "Líneas cambiadas a partir de las que el PR falla. 0 = sin tope."
+        type: number
+        default: 0
+      titulo-convencional:
+        description: "Si es true, el título del PR tiene que seguir Conventional Commits (feat: ..., fix: ...)."
+        type: boolean
+        default: false
+      codeql:
+        description: "auto = solo en repos públicos (en privados GitHub lo cobra aparte); true o false para forzarlo."
+        type: string
+        default: "auto"
+      sonar:
+        description: >-
+          Analiza con SonarQube Cloud desde acá (necesita el secreto SONAR_TOKEN y sonar-project.properties
+          o los dos campos de abajo). Dejarlo en false si el repo ya usa el análisis automático de SonarCloud:
+          los dos juntos no se pueden y SonarCloud rechaza el análisis.
+        type: boolean
+        default: false
+      sonar-organizacion:
+        description: "Organización de SonarQube Cloud (si no está en sonar-project.properties)."
+        type: string
+        default: ""
+      sonar-proyecto:
+        description: "Clave del proyecto en SonarQube Cloud (si no está en sonar-project.properties)."
+        type: string
+        default: ""
+      sonar-host:
+        description: "Servidor de SonarQube. Vacío = SonarQube Cloud (sonarcloud.io)."
+        type: string
+        default: ""
+    secrets:
+      SONAR_TOKEN:
+        description: "Token de SonarQube, solo si sonar es true."
+        required: false
+
+permissions:
+  contents: read
+
+env:
+  WRANGLER_SEND_METRICS: "false"
+  NEXT_TELEMETRY_DISABLED: "1"
+
+jobs:
+  detectar:
+    name: Detectar proyecto
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      node: ${{ steps.d.outputs.node }}
+      python: ${{ steps.d.outputs.python }}
+      hay-node: ${{ steps.d.outputs.hay-node }}
+      hay-python: ${{ steps.d.outputs.hay-python }}
+      lenguajes-codeql: ${{ steps.d.outputs.lenguajes-codeql }}
+      publico: ${{ steps.d.outputs.publico }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - id: d
+        env:
+          DIRECTORIOS: ${{ inputs.directorios }}
+          PRIVADO: ${{ github.event.repository.private }}
+        run: |
+          set -euo pipefail
+          if [ -n "$DIRECTORIOS" ]; then
+            candidatos="$DIRECTORIOS"
+          else
+            candidatos=". $(find . -mindepth 1 -maxdepth 1 -type d ! -name '.*' ! -name node_modules -printf '%P ' | sort)"
+          fi
+          node=(); python=()
+          for d in $candidatos; do
+            [ -f "$d/package.json" ] && node+=("$d")
+            if [ -f "$d/pyproject.toml" ] || [ -f "$d/requirements.txt" ] || [ -f "$d/setup.py" ]; then python+=("$d"); fi
+          done
+          a_json() { if [ "$#" -eq 0 ]; then echo '[]'; else printf '%s\n' "$@" | jq -R . | jq -cs .; fi; }
+          node_json=$(a_json "${node[@]+"${node[@]}"}")
+          python_json=$(a_json "${python[@]+"${python[@]}"}")
+          lenguajes=()
+          [ "${#node[@]}" -gt 0 ] && lenguajes+=("javascript-typescript")
+          [ "${#python[@]}" -gt 0 ] && lenguajes+=("python")
+          [ -d .github/workflows ] && lenguajes+=("actions")
+          {
+            echo "node=$node_json"
+            echo "python=$python_json"
+            echo "hay-node=$([ "${#node[@]}" -gt 0 ] && echo true || echo false)"
+            echo "hay-python=$([ "${#python[@]}" -gt 0 ] && echo true || echo false)"
+            echo "lenguajes-codeql=$(a_json "${lenguajes[@]+"${lenguajes[@]}"}")"
+            echo "publico=$([ "$PRIVADO" = "false" ] && echo true || echo false)"
+          } >> "$GITHUB_OUTPUT"
+          echo "### Proyecto detectado" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Node: $node_json" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Python: $python_json" >> "$GITHUB_STEP_SUMMARY"
+
+  pull-request:
+    name: Título, descripción y tamaño
+    if: github.event_name == 'pull_request' || github.event_name == 'pull_request_target'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Revisar el pull request
+        env:
+          TITULO: ${{ github.event.pull_request.title }}
+          CUERPO: ${{ github.event.pull_request.body }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+          CABEZA: ${{ github.event.pull_request.head.sha }}
+          AVISO: ${{ inputs.tamano-aviso }}
+          MAXIMO: ${{ inputs.tamano-maximo }}
+          CONVENCIONAL: ${{ inputs.titulo-convencional }}
+        run: |
+          set -euo pipefail
+          errores=0
+          falla() { echo "::error::$1"; echo "- ❌ $1" >> "$GITHUB_STEP_SUMMARY"; errores=1; }
+          aviso() { echo "::warning::$1"; echo "- ⚠️ $1" >> "$GITHUB_STEP_SUMMARY"; }
+          echo "### Pull request" >> "$GITHUB_STEP_SUMMARY"
+
+          titulo=$(printf '%s' "$TITULO" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+          if [ "${#titulo}" -lt 10 ]; then falla "El título es muy corto (mínimo 10 caracteres)."; fi
+          if [ "${#titulo}" -gt 100 ]; then falla "El título es muy largo (máximo 100 caracteres)."; fi
+          if grep -qiE '^(wip|update|updates|fix|fixes|cambios|changes|test|prueba|arreglos?|merge branch)\b[[:space:].:]*$|^(update|add|delete|create) [^ ]+\.[a-z0-9]+$' <<< "$titulo"; then
+            falla "El título no dice qué cambia (\"$titulo\")."
+          fi
+          if grep -qiE '^\[?wip\]?\b|do not merge|no mergear' <<< "$titulo"; then
+            falla "El título dice que el PR no está listo (WIP / no mergear)."
+          fi
+          if [ "$CONVENCIONAL" = "true" ] && ! grep -qE '^(feat|fix|docs|style|refactor|perf|test|build|ci|chore|revert)(\([a-z0-9._/-]+\))?!?: .+' <<< "$titulo"; then
+            falla "El título no sigue Conventional Commits (por ejemplo: \"fix(pagos): ...\")."
+          fi
+
+          cuerpo=$(printf '%s' "$CUERPO" | sed '/<!--/,/-->/d' | tr -d '[:space:]')
+          if [ "${#cuerpo}" -lt 20 ]; then falla "Falta la descripción del PR: qué cambia y cómo se probó."; fi
+
+          # Tamaño sin contar lockfiles ni archivos generados.
+          lineas=$(git diff --numstat "$BASE...$CABEZA" -- . \
+            ':(exclude)*package-lock.json' ':(exclude)*pnpm-lock.yaml' ':(exclude)*yarn.lock' \
+            ':(exclude)*poetry.lock' ':(exclude)*uv.lock' ':(exclude)*Cargo.lock' ':(exclude)*.min.*' \
+            | awk '$1 != "-" { s += $1 + $2 } END { print s + 0 }')
+          archivos=$(git diff --name-only "$BASE...$CABEZA" | wc -l)
+          echo "- Cambia $lineas líneas en $archivos archivos (sin lockfiles)." >> "$GITHUB_STEP_SUMMARY"
+          if [ "$MAXIMO" -gt 0 ] && [ "$lineas" -gt "$MAXIMO" ]; then
+            falla "El PR cambia $lineas líneas; el máximo es $MAXIMO. Conviene partirlo."
+          elif [ "$lineas" -gt "$AVISO" ]; then
+            aviso "El PR cambia $lineas líneas. Es grande para revisar de una vez."
+          fi
+
+          # Marcas de conflicto que quedaron sin resolver.
+          if git diff "$BASE...$CABEZA" -U0 | grep -nE '^\+(<<<<<<< |>>>>>>> )' ; then
+            falla "Quedaron marcas de conflicto de merge (<<<<<<< / >>>>>>>) en el código."
+          fi
+
+          # Archivos que no deberían subirse.
+          while IFS= read -r f; do
+            [ -z "$f" ] && continue
+            base=$(basename "$f")
+            case "$base" in
+              .env.example|.env.ejemplo|.env.sample|.env.template|.dev.vars.ejemplo|.dev.vars.example) ;;
+              .env|.env.*|.dev.vars|*.pem|*.key|*.p12|*.pfx|id_rsa|id_ed25519|*.keystore|*.jks|credentials.json|service-account*.json)
+                falla "No se suben archivos con claves o secretos: $f" ;;
+            esac
+            if [ -f "$f" ]; then
+              tam=$(stat -c %s "$f")
+              if [ "$tam" -gt 5242880 ]; then falla "Archivo de más de 5 MB: $f ($((tam / 1048576)) MB). Usá Git LFS o dejalo fuera del repo."; fi
+            fi
+          done < <(git diff --name-only --diff-filter=AMR "$BASE...$CABEZA")
+
+          if [ "$errores" -eq 0 ]; then echo "- ✅ Título, descripción y archivos en orden." >> "$GITHUB_STEP_SUMMARY"; fi
+          exit "$errores"
+
+  secretos:
+    name: Secretos en el código
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      GITLEAKS_VERSION: "8.28.0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Instalar gitleaks
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          base="https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}"
+          archivo="gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          curl -fsSLO "$base/$archivo"
+          curl -fsSLO "$base/gitleaks_${GITLEAKS_VERSION}_checksums.txt"
+          grep " $archivo\$" "gitleaks_${GITLEAKS_VERSION}_checksums.txt" | sha256sum -c -
+          tar -xzf "$archivo" gitleaks
+          echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
+      - name: Buscar claves, tokens y contraseñas
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          CABEZA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -euo pipefail
+          if [ -n "${BASE:-}" ] && [ "$BASE" != "0000000000000000000000000000000000000000" ] && git cat-file -e "$BASE^{commit}" 2>/dev/null; then
+            rango="$BASE..$CABEZA"
+          else
+            rango="-1 $CABEZA"
+          fi
+          echo "Revisando: $rango"
+          if gitleaks git --no-banner --redact --log-opts="$rango" --report-format sarif --report-path "$RUNNER_TEMP/gitleaks.sarif" .; then
+            echo "- ✅ Sin secretos en los commits nuevos." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "::error::gitleaks encontró algo que parece una clave o un token. Sacalo del commit (y rotá la clave si era real)."
+            echo "- ❌ gitleaks encontró posibles secretos (ver el log del paso)." >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+
+  node:
+    name: Node (${{ matrix.dir }})
+    needs: detectar
+    if: needs.detectar.outputs.hay-node == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        dir: ${{ fromJSON(needs.detectar.outputs.node) }}
+    defaults:
+      run:
+        working-directory: ${{ matrix.dir }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Elegir gestor de paquetes y versión
+        id: gestor
+        env:
+          NODE_POR_DEFECTO: ${{ inputs.node-version }}
+          DIR: ${{ matrix.dir }}
+        run: |
+          set -euo pipefail
+          if [ -f pnpm-lock.yaml ]; then g=pnpm; lock=pnpm-lock.yaml
+          elif [ -f yarn.lock ]; then g=yarn; lock=yarn.lock
+          elif [ -f bun.lockb ] || [ -f bun.lock ]; then g=bun; lock=$(ls bun.lock* | head -1)
+          elif [ -f package-lock.json ]; then g=npm; lock=package-lock.json
+          else g=npm; lock=""; fi
+          if [ -f .nvmrc ]; then v=$(tr -d '[:space:]' < .nvmrc)
+          elif [ -f .node-version ]; then v=$(tr -d '[:space:]' < .node-version)
+          else v="$NODE_POR_DEFECTO"; fi
+          echo "gestor=$g" >> "$GITHUB_OUTPUT"
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+          echo "lock=${lock:+$DIR/$lock}" >> "$GITHUB_OUTPUT"
+          echo "Gestor: $g, Node $v"
+      - if: steps.gestor.outputs.gestor == 'pnpm'
+        uses: pnpm/action-setup@v4
+        with:
+          package_json_file: ${{ matrix.dir }}/package.json
+      - if: steps.gestor.outputs.gestor == 'bun'
+        uses: oven-sh/setup-bun@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ steps.gestor.outputs.version }}
+          cache: ${{ steps.gestor.outputs.lock != '' && steps.gestor.outputs.gestor != 'bun' && steps.gestor.outputs.gestor || '' }}
+          cache-dependency-path: ${{ steps.gestor.outputs.lock }}
+      - name: Instalar dependencias
+        env:
+          G: ${{ steps.gestor.outputs.gestor }}
+          LOCK: ${{ steps.gestor.outputs.lock }}
+        run: |
+          set -euo pipefail
+          case "$G" in
+            pnpm) pnpm install --frozen-lockfile ;;
+            yarn) if [ -f .yarnrc.yml ]; then corepack enable && yarn install --immutable; else yarn install --frozen-lockfile; fi ;;
+            bun) bun install --frozen-lockfile ;;
+            npm) if [ -n "$LOCK" ]; then npm ci; else echo "::warning::No hay package-lock.json: conviene subirlo para que las instalaciones sean iguales."; npm install --no-audit; fi ;;
+          esac
+      - name: Dependencias con vulnerabilidades conocidas
+        env:
+          G: ${{ steps.gestor.outputs.gestor }}
+          NIVEL: ${{ inputs.nivel-auditoria }}
+        run: |
+          set -euo pipefail
+          case "$G" in
+            npm) npm audit --audit-level="$NIVEL" ;;
+            pnpm) pnpm audit --audit-level "$NIVEL" ;;
+            yarn) if [ -f .yarnrc.yml ]; then yarn npm audit --all --recursive --severity "$NIVEL"; else yarn audit --level "$NIVEL" --groups dependencies || [ $? -lt 8 ]; fi ;;
+            bun) bun audit --audit-level="$NIVEL" ;;
+          esac
+      - name: Lint, tipos, pruebas y build
+        env:
+          G: ${{ steps.gestor.outputs.gestor }}
+          EXTRA: ${{ inputs.comandos-extra }}
+          DIR: ${{ matrix.dir }}
+        run: |
+          set -euo pipefail
+          tiene() { node -e "process.exit(require('./package.json').scripts?.['$1'] ? 0 : 1)"; }
+          correr() { echo "::group::$G run $1"; $G run "$1"; echo "::endgroup::"; echo "- ✅ $1" >> "$GITHUB_STEP_SUMMARY"; }
+          echo "### Node ($DIR)" >> "$GITHUB_STEP_SUMMARY"
+          for s in lint typecheck test build; do
+            if tiene "$s"; then correr "$s"; fi
+          done
+          if ! tiene typecheck && [ -f tsconfig.json ] && [ -x node_modules/.bin/tsc ]; then
+            echo "::group::tsc --noEmit"; node_modules/.bin/tsc --noEmit -p .; echo "::endgroup::"
+            echo "- ✅ tipos (tsc --noEmit)" >> "$GITHUB_STEP_SUMMARY"
+          fi
+          if ! tiene test; then
+            echo "::warning::El proyecto no tiene script \"test\": no se corrió ninguna prueba."
+            echo "- ⚠️ sin script test" >> "$GITHUB_STEP_SUMMARY"
+          fi
+          if [ -n "$EXTRA" ]; then
+            while IFS= read -r cmd; do
+              [ -z "$cmd" ] && continue
+              echo "::group::$cmd"; bash -euo pipefail -c "$cmd"; echo "::endgroup::"
+              echo "- ✅ $cmd" >> "$GITHUB_STEP_SUMMARY"
+            done <<< "$EXTRA"
+          fi
+          if ! git diff --quiet; then
+            echo "::error::La instalación o el build cambiaron archivos del repo (¿lockfile desactualizado?)."
+            git status --short
+            exit 1
+          fi
+
+  python:
+    name: Python (${{ matrix.dir }})
+    needs: detectar
+    if: needs.detectar.outputs.hay-python == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        dir: ${{ fromJSON(needs.detectar.outputs.python) }}
+    defaults:
+      run:
+        working-directory: ${{ matrix.dir }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Versión de Python
+        id: v
+        env:
+          PY_POR_DEFECTO: ${{ inputs.python-version }}
+        run: |
+          if [ -f .python-version ]; then echo "version=$(tr -d '[:space:]' < .python-version)" >> "$GITHUB_OUTPUT"
+          else echo "version=$PY_POR_DEFECTO" >> "$GITHUB_OUTPUT"; fi
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ steps.v.outputs.version }}
+      - name: Instalar dependencias
+        run: |
+          set -euo pipefail
+          python -m pip install --upgrade pip
+          python -m pip install pip-audit ruff pytest
+          if [ -f requirements.txt ]; then python -m pip install -r requirements.txt; fi
+          if [ -f requirements-dev.txt ]; then python -m pip install -r requirements-dev.txt; fi
+          if [ -f pyproject.toml ] || [ -f setup.py ]; then
+            python -m pip install -e . || python -m pip install . || echo "::warning::No se pudo instalar el proyecto como paquete; sigo con lo instalado."
+          fi
+      - name: Dependencias con vulnerabilidades conocidas
+        run: |
+          set -euo pipefail
+          if [ -f requirements.txt ]; then pip-audit -r requirements.txt; else pip-audit; fi
+      - name: Lint y pruebas
+        env:
+          DIR: ${{ matrix.dir }}
+        run: |
+          set -euo pipefail
+          echo "### Python ($DIR)" >> "$GITHUB_STEP_SUMMARY"
+          if [ -f ruff.toml ] || [ -f .ruff.toml ] || grep -q '^\[tool\.ruff' pyproject.toml 2>/dev/null; then
+            ruff check . && echo "- ✅ ruff" >> "$GITHUB_STEP_SUMMARY"
+          else
+            # Sin configuración propia: solo errores graves (sintaxis, nombres sin definir).
+            ruff check --select E9,F63,F7,F82 . && echo "- ✅ ruff (errores graves)" >> "$GITHUB_STEP_SUMMARY"
+          fi
+          if [ -n "$(find . \( -path ./.venv -o -path ./node_modules \) -prune -o \( -name 'test_*.py' -o -name '*_test.py' \) -print)" ]; then
+            python -m pytest -q && echo "- ✅ pytest" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "::warning::No se encontraron pruebas de Python."
+            echo "- ⚠️ sin pruebas" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+  dependencias-nuevas:
+    name: Dependencias nuevas
+    needs: detectar
+    if: github.event_name == 'pull_request' && (inputs.codeql == 'true' || (inputs.codeql == 'auto' && needs.detectar.outputs.publico == 'true'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/dependency-review-action@v4
+        with:
+          fail-on-severity: ${{ inputs.nivel-auditoria }}
+          comment-summary-in-pr: never
+
+  codeql:
+    name: CodeQL (${{ matrix.lenguaje }})
+    needs: detectar
+    if: needs.detectar.outputs.lenguajes-codeql != '[]' && (inputs.codeql == 'true' || (inputs.codeql == 'auto' && needs.detectar.outputs.publico == 'true'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      security-events: write
+      actions: read
+    strategy:
+      fail-fast: false
+      matrix:
+        lenguaje: ${{ fromJSON(needs.detectar.outputs.lenguajes-codeql) }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: github/codeql-action/init@v3
+        with:
+          languages: ${{ matrix.lenguaje }}
+          build-mode: none
+          queries: security-extended
+      - uses: github/codeql-action/analyze@v3
+        with:
+          category: "/language:${{ matrix.lenguaje }}"
+
+  sonar:
+    name: SonarQube
+    if: inputs.sonar
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Revisar la configuración
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+          ORG: ${{ inputs.sonar-organizacion }}
+          PROYECTO: ${{ inputs.sonar-proyecto }}
+        run: |
+          set -euo pipefail
+          if [ -z "$SONAR_TOKEN" ]; then
+            echo "::error::Falta el secreto SONAR_TOKEN. Cargalo en Settings → Secrets and variables → Actions y llamá al workflow con 'secrets: inherit'."
+            exit 1
+          fi
+          if [ ! -f sonar-project.properties ] && [ -z "$PROYECTO" ]; then
+            echo "::error::Falta la clave del proyecto: poné sonar-proyecto (y sonar-organizacion) o un sonar-project.properties."
+            exit 1
+          fi
+      - uses: SonarSource/sonarqube-scan-action@v5
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+          SONAR_HOST_URL: ${{ inputs.sonar-host || 'https://sonarcloud.io' }}
+        with:
+          args: >
+            ${{ inputs.sonar-organizacion != '' && format('-Dsonar.organization={0}', inputs.sonar-organizacion) || '' }}
+            ${{ inputs.sonar-proyecto != '' && format('-Dsonar.projectKey={0}', inputs.sonar-proyecto) || '' }}
+            -Dsonar.qualitygate.wait=true
+
+  resultado:
+    name: Resultado
+    if: always()
+    needs: [detectar, pull-request, secretos, node, python, dependencias-nuevas, codeql, sonar]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Juntar resultados
+        env:
+          RESULTADOS: ${{ toJSON(needs) }}
+        run: |
+          set -euo pipefail
+          echo "### Resultado" >> "$GITHUB_STEP_SUMMARY"
+          malos=$(printf '%s' "$RESULTADOS" | jq -r 'to_entries[] | select(.value.result == "failure" or .value.result == "cancelled") | .key')
+          printf '%s' "$RESULTADOS" | jq -r 'to_entries[] | "- \(.key): \(.value.result)"' >> "$GITHUB_STEP_SUMMARY"
+          if [ -n "$malos" ]; then
+            echo "::error::Fallaron: $(tr '\n' ' ' <<< "$malos")"
+            exit 1
+          fi
+          echo "Todo en orden."

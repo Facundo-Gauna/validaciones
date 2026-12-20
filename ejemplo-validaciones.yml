@@ -1,0 +1,33 @@
+# Copiar en cada repo como .github/workflows/validaciones.yml
+name: Validaciones
+
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, edited, synchronize, reopened, ready_for_review]
+  push:
+    branches: [main]
+
+concurrency:
+  group: validaciones-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  pull-requests: read
+  security-events: write
+  actions: read
+
+jobs:
+  validaciones:
+    uses: Facundo-Gauna/validaciones/.github/workflows/validaciones-reutilizable.yml@v1
+    # secrets: inherit              # solo si usás sonar: true
+    # with:                         # todo opcional
+    #   directorios: app            # si el código no está en la raíz
+    #   comandos-extra: |           # comandos propios del proyecto, uno por línea
+    #     npm run e2e
+    #   tamano-maximo: 1500         # frenar PR enormes (por defecto solo avisa desde 600 líneas)
+    #   titulo-convencional: true   # títulos tipo "fix(pagos): ..."
+    #   sonar: true                 # SonarQube desde acá, solo si el repo NO usa el análisis automático
+    #   sonar-organizacion: facundo-gauna
+    #   sonar-proyecto: Facundo-Gauna_NOMBRE
